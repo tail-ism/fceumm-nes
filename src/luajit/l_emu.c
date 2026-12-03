@@ -1,0 +1,218 @@
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "lua.h"
+#include "lualib.h"
+#include "lauxlib.h"
+
+#include "l_emu.h"
+
+#include "l_cpu.h"
+#include "l_memory.h"
+#include "l_ppu.h"
+#include "l_state.h"
+
+
+
+static void lua_log(const char *format, ...)
+{
+   char buffer[2048];
+   va_list args;
+   
+   va_start(args, format);
+   vsnprintf(buffer, sizeof(buffer), format, args);
+   va_end(args);
+   
+   extern void FCEUD_Message(const char *s);
+   FCEUD_Message(buffer);
+}
+
+
+
+static void lua_warn(const char *format, ...)
+{
+   char buffer[2048];
+   va_list args;
+   
+   va_start(args, format);
+   vsnprintf(buffer, sizeof(buffer), format, args);
+   va_end(args);
+   
+   extern void FCEUD_PrintError(const char *c);
+   FCEUD_PrintError(buffer);
+}
+
+
+
+// ffi init functions
+typedef void (*InitFunc)(void);
+
+
+static const InitFunc lua_init_modules[] = {
+    lua_memory_init,
+    lua_ppu_init,
+    lua_X6502_init,
+    NULL
+};
+
+
+static void run_lua_inits(void) {
+    for (int i = 0; lua_init_modules[i] != NULL; i++) {
+        lua_init_modules[i]();
+    }
+}
+
+
+// Global Lua State pointer
+lua_State *g_lua = NULL;
+static int cached_pre_frame_ref  = LUA_NOREF;
+static int cached_post_frame_ref = LUA_NOREF;
+
+
+void lua_append_to_symbol_table(lua_State *L, const char *table_name, const lua_CoreSymbol *symbols) {
+	if( L == NULL )
+		L = g_lua;
+
+
+    lua_getglobal(L, table_name);
+
+
+    // If it doesn't exist, create it
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);       // Pop the nil
+
+        lua_newtable(L);
+        lua_pushvalue(L, -1); // Duplicate for setglobal
+        lua_setglobal(L, table_name);
+    }
+
+
+    for (int i = 0; symbols[i].name != NULL; i++) {
+        lua_pushlightuserdata(L, symbols[i].ptr);
+        lua_setfield(L, -2, symbols[i].name);      // Pops pointer, saves to table
+    }
+
+    
+    // Clean up the stack by popping the table when done (getglobal)
+    lua_pop(L, 1);
+}
+
+
+
+static int lua_panic(lua_State *L) {
+    const char *msg = lua_tostring(L, -1);
+
+    // Log the actual crash message so modders know exactly what broke
+    printf("FATAL LUA PANIC: %s\n", msg ? msg : "unknown error");
+    
+    // Instead of crashing, gracefully terminate the process or return an exit code
+    exit(1); 
+
+    return 0;
+}
+
+
+
+void CloseLua(void) {
+	lua_X6502_reset();
+	lua_state_reset();
+	cached_pre_frame_ref  = LUA_NOREF;
+	cached_post_frame_ref  = LUA_NOREF;
+
+	if (g_lua) {
+		lua_close(g_lua);
+		g_lua = NULL;
+	}
+}
+
+
+
+void RegisterLua() {
+	CloseLua();
+
+	lua_State *L = luaL_newstate();
+
+	if (!L) {
+		lua_warn("Failed to initialize LuaJIT state.\n");
+		return;
+	}
+	
+	g_lua = L;
+
+
+    luaL_openlibs(L);
+
+
+	// atomic crash handler
+	lua_atpanic(L, lua_panic);
+
+
+	run_lua_inits();
+
+
+
+    // modder script
+	if (luaL_loadfile(L, "boot.lua") != LUA_OK) {
+		printf("Syntax Error: %s\n", lua_tostring(L, -1));
+		lua_pop(L, 1);
+
+		lua_close(L);
+		g_lua = NULL;
+		return;
+	}
+	else {
+		// Use a strict, protected lua_pcall with an explicit error handler if desired
+		// (Passing 0 arguments, LUA_MULTRET results, and 0 for no custom msgh)
+		int status = lua_pcall(L, 0, LUA_MULTRET, 0); 
+		if (status != LUA_OK) {
+			lua_warn("Lua error: %s\n", lua_tostring(L, -1));
+			//lua_pop(L, 1);  // close wipes anyway
+
+			lua_close(L);
+			g_lua = NULL;
+			return;
+		}
+	}
+
+
+	lua_log("Lua state initialized successfully.\n");
+}
+
+
+static void run_emu_frame_cb(lua_State *L, const char *field_name, int *cached_ref)
+{
+	if (!L) return;
+
+	if (*cached_ref == LUA_NOREF) {
+		lua_getglobal(L, "emu");
+
+		if (lua_istable(L, -1)) {
+			lua_getfield(L, -1, field_name);
+
+			if (lua_isfunction(L, -1)) {
+				*cached_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+			} else {
+				lua_pop(L, 1);
+			}
+		}
+		lua_pop(L, 1);
+	}
+
+	if (*cached_ref == LUA_NOREF) return;
+
+	lua_rawgeti(L, LUA_REGISTRYINDEX, *cached_ref);
+
+	if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+		lua_pop(L, 1);
+	}
+}
+
+void lua_pre_frame_run(void) {
+	run_emu_frame_cb(g_lua, "pre_frame_run", &cached_pre_frame_ref);
+}
+
+void lua_post_frame_run(void) {
+	run_emu_frame_cb(g_lua, "post_frame_run", &cached_post_frame_ref);
+}
