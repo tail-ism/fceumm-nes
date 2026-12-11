@@ -26,7 +26,7 @@ if (X1 >= 2) {
 
 	pixdata |= ppulut3[XOffset | (atlatch << 3)];
 
-	{
+    {
 		/* All eight pens are fetched before any store: P may alias
 		 * PALRAM (both uint8_t), so interleaving would serialise each
 		 * load behind the previous store. */
