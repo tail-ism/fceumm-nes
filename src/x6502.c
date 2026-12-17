@@ -527,17 +527,20 @@ lua_step:
 		if( unlikely(pc_wait_loop(_PC)) ) {
 			lua_cpu.flags &= ~CPU_WAIT;
 			_PI = _P;
-			ADDCYC(1);
 
-			temp = (int32_t)(timestamp - hook_ts);
-			hook_ts = timestamp;
+			while ((int32_t)timestamp < end_ts && !_IRQlow) {
+				ADDCYC(1);
 
-			if (MapIRQHook) MapIRQHook(temp);
-			if (!run_overclocked)
-				FCEU_SoundCPUHook(temp);
+				temp = (int32_t)(timestamp - hook_ts);
+				hook_ts = timestamp;
+
+				if (MapIRQHook) MapIRQHook(temp);
+				if (!run_overclocked)
+					FCEU_SoundCPUHook(temp);
+			}
 
 			x6502_hook_ts = hook_ts;
-			return 0;
+			return ((int32_t)timestamp >= end_ts) ? 1 : 0;
 		}
 #endif
 
