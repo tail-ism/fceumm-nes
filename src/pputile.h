@@ -26,7 +26,7 @@ if (X1 >= 2) {
 
 	pixdata |= ppulut3[XOffset | (atlatch << 3)];
 
-	{
+    {
 		/* All eight pens are fetched before any store: P may alias
 		 * PALRAM (both uint8_t), so interleaving would serialise each
 		 * load behind the previous store. */
@@ -46,6 +46,27 @@ if (X1 >= 2) {
 		P[5] = p5;
 		P[6] = p6;
 		P[7] = p7;
+
+#ifdef LUAJIT
+		{
+			uint16_t t0 = nt_pipe[0], t1 = nt_pipe[1];
+			const uint8_t *ov0 = ((t0 & 0x3FF) < 960) ? lua_nt_pal[t0 >> 10][t0 & 0x3FF] : NULL;
+			const uint8_t *ov1 = ((t1 & 0x3FF) < 960) ? lua_nt_pal[t1 >> 10][t1 & 0x3FF] : NULL;
+
+			if ((ov0 && (ov0[1] & ov0[2] & ov0[3]) != 0xFF) ||
+			    (ov1 && (ov1[1] & ov1[2] & ov1[3]) != 0xFF)) {
+				int split = 8 - XOffset;
+				for (int px = 0; px < 8; px++) {
+					uint8_t pen = (pixdata >> (px * 4)) & 3;
+					if (pen) {
+						const uint8_t *ov = (px < split) ? ov0 : ov1;
+						if (ov && ov[pen] != 0xFF)
+							P[px] = ov[pen];
+					}
+				}
+			}
+		}
+#endif
 	}
 	P += 8;
 }
@@ -56,6 +77,17 @@ if (X1 >= 2) {
 	zz = RefreshAddr & 0x1F;
 	C = vnapage[(RefreshAddr >> 10) & 3];
 	vadr = (C[RefreshAddr & 0x3ff] << 4) + vofs;	/* Fetch name table byte. */
+
+#ifdef LUAJIT
+	{
+		uint32_t nt_idx = RefreshAddr & 0x3FF;
+		if (nt_idx < 960) {
+			uint16_t ov_tile = lua_nt_tile[(RefreshAddr >> 10) & 3][nt_idx];
+			if (ov_tile != 0xFFFF)
+				vadr = ((uint32_t)(ov_tile & 0xFF) << 4) + vofs;
+		}
+	}
+#endif
 #endif
 
 #ifdef PPUT_HOOK
@@ -80,6 +112,11 @@ atlatch |= cc << 2;
 pshift[0] <<= 8;
 pshift[1] <<= 8;
 
+#ifdef LUAJIT
+	nt_pipe[0] = nt_pipe[1];
+	nt_pipe[1] = (uint16_t)(RefreshAddr & 0x0FFF);
+#endif
+
 #ifdef PPUT_MMC5SP
 	C = MMC5HackVROMPTR + vadr;
 	C += ((MMC5HackSPPage & 0x3f & MMC5HackVROMMask) << 12);
@@ -93,6 +130,31 @@ pshift[1] <<= 8;
 	#else
 		C = VRAMADR(vadr);
 	#endif
+#endif
+
+#ifdef LUAJIT
+	{
+		uint32_t nt_idx = RefreshAddr & 0x3FF;
+		if (nt_idx < 960) {
+			uint16_t ov_tile = lua_nt_tile[(RefreshAddr >> 10) & 3][nt_idx];
+			if (ov_tile != 0xFFFF) {
+				if (ov_tile >= LUA_EXT_CHR_BASE) {
+					uint16_t ext_id = ov_tile - LUA_EXT_CHR_BASE;
+					if (ext_id < LUA_EXT_CHR_TILES)
+						C = &lua_ext_chr[ext_id][vofs & 7];
+				} else if ((ov_tile >> 8) != 0) {
+					extern uint8_t *CHRptr[32];
+					extern uint32_t CHRsize[32];
+					uint8_t *chr_base = CHRptr[0] ? CHRptr[0] : CHRptr[0x10];
+					uint32_t chr_len  = CHRptr[0] ? CHRsize[0] : CHRsize[0x10];
+					uint8_t hi        = (uint8_t)(ov_tile >> 8);
+					uint32_t chr_off  = ((uint32_t)(hi - 1) << 10) + (vadr & 0x3FF);
+					if (chr_base != NULL && chr_off < chr_len)
+						C = chr_base + chr_off;
+				}
+			}
+		}
+	}
 #endif
 
 #ifdef PPUT_HOOK

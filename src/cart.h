@@ -109,6 +109,9 @@ void FCEU_OpenGenie(void);
 void FCEU_CloseGenie(void);
 void FCEU_KillGenie(void);
 
+int GetRomAddress(int addr);
+
+
 /* Helpers for the iNES1-vs-iNES2 sizing dichotomy.
  *
  * iNES1 headers don't carry explicit RAM-size fields, so mappers fall

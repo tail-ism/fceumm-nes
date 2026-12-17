@@ -38,6 +38,11 @@
 #include        "video.h"
 #include        "input.h"
 
+#ifdef LUAJIT
+#include		"luajit/l_emu.h"
+#include		"luajit/l_ppu.h"
+#endif
+
 #ifdef HAVE_HDPACK
 #include        "hdpack/hdpack.h"
 #endif
@@ -61,7 +66,7 @@ static void FASTAPASS(1) RefreshLine(int lastpixel);
 static void RefreshSprites(void);
 static void CopySprites(uint8_t *target);
 
-static void Fixit1(void);
+static void IncYScroll(void);
 static uint32_t ppulut1[256];
 static uint32_t ppulut2[256];
 static uint32_t ppulut3[128];
@@ -128,9 +133,22 @@ static int maxsprites = 8;
 int scanline;
 static uint32_t scanlines_per_frame;
 
+#define V_FLIP  0x80
+#define H_FLIP  0x40
+#define SP_BACK 0x20
+
+typedef struct {
+	uint8_t y, no, atr, x;
+} SPR;
+
+typedef struct {
+	uint8_t ca[2], atr, x, idx;
+} SPRB;
+
 uint8_t PPU[4];
 uint8_t PPUSPL;
-uint8_t NTARAM[0x800], PALRAM[0x20], SPRAM[0x100], SPRBUF[0x100];
+uint8_t NTARAM[0x800], PALRAM[0x20], SPRAM[0x100];//, SPRBUF[0x100];
+SPRB SPRBUF[64];
 uint8_t UPALRAM[0x03];/* for 0x4/0x8/0xC addresses in palette, the ones in
 					 * 0x20 are 0 to not break fceu rendering.
 					 */
@@ -147,6 +165,29 @@ static uint8_t * MMC5BGVRAMADR(uint32_t V) {
 			return &MMC5BGVPage[(V) >> 10][(V)];
 	} else return &MMC5BGVPage[(V) >> 10][(V)];
 }
+
+#define PAL(c)  ((c) + cc)
+
+#define GETLASTPIXEL    (PAL ? ((timestamp * 48 - linestartts) / 15) : ((timestamp * 48 - linestartts) >> 4))
+
+static uint8_t *Pline, *Plinef;
+static int firsttile;
+static int linestartts;
+static int tofix = 0;
+
+typedef struct {
+	uint16_t dot;
+	uint8_t ppu1;
+	uint8_t pad;
+} PPU1TintEvent;
+
+/* At most ~29 4-cycle CPU writes fit in a 114-cycle scanline. */
+#define MAX_TINT_EVENTS 32
+static PPU1TintEvent tint_queue[MAX_TINT_EVENTS];
+static int tint_count = 0;
+static uint8_t tint_line_start_ppu1 = 0;
+uint8_t ppu_frame_tint_lines[240];
+uint8_t ppu_frame_has_tint = 0;
 
 /* Sprite 0 on the current line, until its hit is found (0x100: none). */
 static int32_t sphitx;
@@ -255,7 +296,27 @@ static DECLFW(B2000) {
 }
 
 static DECLFW(B2001) {
-	FCEUPPU_LineUpdate();
+	uint8_t changed = PPU[1] ^ V;
+
+	if (changed & 0x1E)
+		FCEUPPU_LineUpdate();
+
+	if (changed & 0xE1) {
+		int dot = GETLASTPIXEL - 16;
+		if (dot < 0)
+			dot = 0;
+
+		if (dot < 256) {
+			if (tint_count > 0 && tint_queue[tint_count - 1].dot == (uint16_t)dot)
+				tint_queue[tint_count - 1].ppu1 = V;
+			else if (tint_count < MAX_TINT_EVENTS) {
+				tint_queue[tint_count].dot = (uint16_t)dot;
+				tint_queue[tint_count].ppu1 = V;
+				tint_count++;
+			}
+		}
+	}
+
 	PPUGenLatch = V;
 	PPU[1] = V;
 	if (V & 0xE0)
@@ -362,15 +423,6 @@ static DECLFW(B4014) {
 		X6502_DMW(0x2004, X6502_DMR(t + x));
 }
 
-#define PAL(c)  ((c) + cc)
-
-#define GETLASTPIXEL    (PAL ? ((timestamp * 48 - linestartts) / 15) : ((timestamp * 48 - linestartts) >> 4))
-
-static uint8_t *Pline, *Plinef;
-static int firsttile;
-static int linestartts;
-static int tofix = 0;
-
 static void ResetRL(uint8_t *target) {
 	memset(target, 0xFF, 256);
 	if (InputScanlineHook)
@@ -379,6 +431,8 @@ static void ResetRL(uint8_t *target) {
 	Pline = target;
 	firsttile = 0;
 	linestartts = x6502_count_base;
+	tint_line_start_ppu1 = PPU[1];
+	tint_count = 0;
 	tofix = 0;
 	FCEUPPU_LineUpdate();
 	tofix = 1;
@@ -413,7 +467,7 @@ static void CheckSpriteHit(int p);
 static void EndRL(void) {
 	RefreshLine(272);
 	if (tofix)
-		Fixit1();
+		IncYScroll();
 	CheckSpriteHit(272);
 	Pline = 0;
 }
@@ -442,6 +496,9 @@ static int spork = 0;
 static void FASTAPASS(1) RefreshLine(int lastpixel) {
 	static uint32_t pshift[2];
 	static uint32_t atlatch;
+#ifdef LUAJIT
+	static uint16_t nt_pipe[2] = { 0xFFFF, 0xFFFF };
+#endif
 	uint32_t smorkus = RefreshAddr;
 
 	#define RefreshAddr smorkus
@@ -490,7 +547,7 @@ static void FASTAPASS(1) RefreshLine(int lastpixel) {
 
 		#define TOFIXNUM (272 - 0x4)
 		if (lastpixel >= TOFIXNUM && tofix) {
-			Fixit1();
+			IncYScroll();
 			tofix = 0;
 		}
 
@@ -613,7 +670,7 @@ static void FASTAPASS(1) RefreshLine(int lastpixel) {
 	}
 
 	if (lastpixel >= TOFIXNUM && tofix) {
-		Fixit1();
+		IncYScroll();
 		tofix = 0;
 	}
 
@@ -627,7 +684,7 @@ static void FASTAPASS(1) RefreshLine(int lastpixel) {
 	firsttile = lasttile;
 }
 
-static INLINE void Fixit2(void) {
+static INLINE void CopyHScroll(void) {
 	if (ScreenON || SpriteON) {
 		uint32_t rad = RefreshAddr;
 		rad &= 0xFBE0;
@@ -636,7 +693,7 @@ static INLINE void Fixit2(void) {
 	}
 }
 
-static void Fixit1(void) {
+static void IncYScroll(void) {
 	if (ScreenON || SpriteON) {
 		uint32_t rad = RefreshAddr;
 
@@ -654,9 +711,63 @@ static void Fixit1(void) {
 	}
 }
 
+static void ApplyTintSpan(uint8_t *target, uint8_t *dtarget, int x0, int x1, uint8_t ppu1)
+{
+	uint32_t and_mask = 0xFFFFFFFFu;
+	uint32_t or_mask;
+	uint8_t b_and;
+	uint8_t b_or;
+	uint8_t emph = ppu1 >> 5;
+	int x = x0;
+	int aligned_start;
+	int aligned_end;
+
+	if ((ScreenON || SpriteON) && (ppu1 & 0x01))
+		and_mask = 0x30303030u;
+
+	if (emph == 0x7) {
+		and_mask &= 0x3f3f3f3fu;
+		or_mask   = 0xc0c0c0c0u;
+	} else if (ppu1 & 0xE0) {
+		or_mask   = 0x40404040u;
+	} else {
+		and_mask &= 0x3f3f3f3fu;
+		or_mask   = 0x80808080u;
+	}
+
+	b_and = (uint8_t)and_mask;
+	b_or  = (uint8_t)or_mask;
+
+	aligned_start = (x0 + 3) & ~3;
+	aligned_end   = x1 & ~3;
+
+	if (aligned_start >= aligned_end) {
+		for (; x < x1; x++)
+			target[x] = (target[x] & b_and) | b_or;
+	} else {
+		for (; x < aligned_start; x++)
+			target[x] = (target[x] & b_and) | b_or;
+		for (; x < aligned_end; x += 4) {
+			uint32_t w;
+			memcpy(&w, target + x, 4);
+			w = (w & and_mask) | or_mask;
+			memcpy(target + x, &w, 4);
+		}
+		for (; x < x1; x++)
+			target[x] = (target[x] & b_and) | b_or;
+	}
+
+	memset(dtarget + x0, emph, x1 - x0);
+}
+
 void MMC5_hb(int);		/* Ugh ugh ugh. */
 static void DoLine(void)
 {
+#ifdef LUAJIT
+    //if (scanline == 0)
+		//lua_scanline_run();
+#endif
+
 	int x;
 	uint8_t *target = NULL;
 	uint8_t *dtarget = NULL;
@@ -703,8 +814,16 @@ static void DoLine(void)
 	if (SpriteON)
 		CopySprites(target);
 
+	if (scanline < 240)
+	{
+		ppu_frame_tint_lines[scanline] = (uint8_t)(tint_count > 0);
+		if (tint_count > 0)
+			ppu_frame_has_tint = 1;
+	}
+	
 	/* One pass over the line: greyscale (while rendering), then the
 	 * palette bank bits the line's emphasis selects. */
+	if (!tint_count)
 	{
 		uint32_t and_mask = 0xFFFFFFFFu;
 		uint32_t or_mask;
@@ -726,10 +845,28 @@ static void DoLine(void)
 			w = (w & and_mask) | or_mask;
 			memcpy(target + x, &w, 4);
 		}
+		
+		/* The line's colour emphasis, one byte per pixel. */
+		memset(dtarget, PPU[1] >> 5, 256);
 	}
+    else
+    {
+		int cur_x = 0;
+		uint8_t cur_ppu1 = tint_line_start_ppu1;
+		int i;
 
-	/* The line's colour emphasis, one byte per pixel. */
-	memset(dtarget, PPU[1] >> 5, 256);
+		for (i = 0; i <= tint_count; i++)
+        {
+			int next_x = (i < tint_count) ? tint_queue[i].dot : 256;
+			if (next_x > cur_x)
+            {
+				ApplyTintSpan(target, dtarget, cur_x, next_x, cur_ppu1);
+				cur_x = next_x;
+			}
+			if (i < tint_count)
+				cur_ppu1 = tint_queue[i].ppu1;
+		}
+	}
 
     sphitx = 0x100;
 
@@ -737,15 +874,15 @@ static void DoLine(void)
 		FetchSpriteData();
 
 	if (GameHBIRQHook && (ScreenON || SpriteON) && ((PPU[0] & 0x38) != 0x18)) {
-		X6502_Run(6);
-		Fixit2();
-		X6502_Run(4);
+		X6502_Run(1);
+		CopyHScroll();	/* dot 257 */
+		X6502_Run(9);	/* dot 266 = MMC3 */
 		GameHBIRQHook();
 		X6502_Run(85 - 16 - 10);
 	} else {
-		X6502_Run(6);	/* Tried 65, caused problems with Slalom(maybe others) */
-		Fixit2();
-		X6502_Run(85 - 6 - 16);
+		X6502_Run(1);
+		CopyHScroll();	/* dot 257 */
+		X6502_Run(85 - 1 - 16);
 
 		/* A semi-hack for Star Trek: 25th Anniversary */
 		if (GameHBIRQHook && (ScreenON || SpriteON) && ((PPU[0] & 0x38) != 0x18))
@@ -762,18 +899,6 @@ static void DoLine(void)
 	}
 	X6502_Run(16);
 }
-
-#define V_FLIP  0x80
-#define H_FLIP  0x40
-#define SP_BACK 0x20
-
-typedef struct {
-	uint8_t y, no, atr, x;
-} SPR;
-
-typedef struct {
-	uint8_t ca[2], atr, x;
-} SPRB;
 
 void FCEUI_DisableSpriteLimitation(int a) {
 	maxsprites = a ? 64 : 8;
@@ -894,13 +1019,9 @@ static void FetchSpriteData(void) {
 					dst.ca[1] = C[8];
 					dst.x = spr->x;
 					dst.atr = spr->atr;
+					dst.idx = (uint8_t)i;
 
-					/* memcpy avoids the strict-aliasing UB of casting
-					 * a uint8_t buffer and a struct SPRB through a
-					 * uint32_t* and also dodges the alignment trap on
-					 * strict-alignment hosts. The compiler emits the
-					 * same single 32-bit move on x86/ARM. */
-					memcpy(&SPRBUF[ns << 2], &dst, 4);
+					SPRBUF[ns] = dst;
 
 #ifdef HAVE_HDPACK
 					/* HD packs: record the sprite for next
@@ -965,9 +1086,9 @@ static void FetchSpriteData(void) {
 					dst.ca[1] = C[8];
 					dst.x = spr->x;
 					dst.atr = spr->atr;
+					dst.idx = (uint8_t)i;
 
-
-					memcpy(&SPRBUF[ns << 2], &dst, 4);
+					SPRBUF[ns] = dst;
 
 #ifdef HAVE_HDPACK
 					/* HD packs: record the sprite for next
@@ -1045,8 +1166,21 @@ static void RefreshSprites(void) {
 								((J >> 7) & 0x01);
 			}
 
+			uint8_t custom_vb[4];
 			C = sprlinebuf + x;
 			VB = (PALRAM + 0x10) + ((atr & 3) << 2);
+#ifdef LUAJIT
+			{
+				const uint8_t *ov = lua_spr_pal[spr->idx];
+				if ((ov[1] & ov[2] & ov[3]) != 0xFF) {
+					custom_vb[0] = VB[0];
+					custom_vb[1] = (ov[1] != 0xFF) ? ov[1] : VB[1];
+					custom_vb[2] = (ov[2] != 0xFF) ? ov[2] : VB[2];
+					custom_vb[3] = (ov[3] != 0xFF) ? ov[3] : VB[3];
+					VB = custom_vb;
+				}
+			}
+#endif
 
 			if (atr & SP_BACK) {
 				if (atr & H_FLIP) {
@@ -1216,6 +1350,8 @@ void FCEUPPU_Reset(void) {
 	vtoggle = 0;
 	ppudead = 2;
 	kook = 0;
+	ppu_frame_has_tint = 0;
+	memset(ppu_frame_tint_lines, 0, sizeof(ppu_frame_tint_lines));
 }
 
 void FCEUPPU_Power(void) {
@@ -1304,6 +1440,12 @@ int FCEUPPU_Loop(int skip) {
 				if (PPU_hook) PPU_hook(RefreshAddr & 0x3fff);
 			}
 
+#ifdef LUAJIT
+			/* be wary of -16 cycle prefetch tiles */
+			if (GameInfo->type != GIT_NSF)
+				lua_draw_frame_run();
+#endif
+
 			/* Clean this stuff up later. */
 			spork = numsprites = 0;
 			ResetRL(XBuf);
@@ -1317,6 +1459,10 @@ int FCEUPPU_Loop(int skip) {
 			int x, max, maxref;
 
 			deemp = PPU[1] >> 5;
+			if (ppu_frame_has_tint) {
+				ppu_frame_has_tint = 0;
+				memset(ppu_frame_tint_lines, 0, sizeof(ppu_frame_tint_lines));
+			}
 
          /* manual samples can't play correctly with overclocking */
 			if (DMC_7bit && skip_7bit_overclocking)
@@ -1383,4 +1529,22 @@ SFORMAT FCEUPPU_STATEINFO[] = {
 void FCEUPPU_SaveState(void) {
 	TempAddrT = TempAddr;
 	RefreshAddrT = RefreshAddr;
+}
+
+int PPU_GetCycle(void) {
+	int dot = GETLASTPIXEL - 16;
+	if (dot < 0)
+		dot += 341;
+	return dot;
+}
+
+int PPU_GetScanline(void) {
+	int dot = GETLASTPIXEL - 16;
+	int sl = scanline;
+	if (dot < 0) {
+		sl--;
+		if (sl < 0)
+			sl = (int)totalscanlines - 1; /* wraps scanline 0 dot -16..-1 to pre-render line */
+	}
+	return sl;
 }

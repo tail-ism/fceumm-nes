@@ -55,6 +55,8 @@ ifneq ($(GIT_VERSION)," unknown")
 	CFLAGS += -DGIT_VERSION=\"$(GIT_VERSION)\"
 endif
 
+CORE_DIR := src
+
 ifneq (,$(findstring msvc,$(platform)))
 LIBM :=
 else
@@ -67,6 +69,7 @@ ifeq ($(platform), unix)
 	TARGET := $(TARGET_NAME)_libretro.so
 	fpic := -fPIC
     WANT_32BPP := 1
+	HAVE_LUAJIT := 1
 ifneq ($(findstring SunOS,$(shell uname -a)),)
 	CC = gcc
 	SHARED := -shared -z defs
@@ -84,6 +87,7 @@ else ifeq ($(platform), osx)
 	TARGET := $(TARGET_NAME)_libretro.dylib
 	fpic := -fPIC
 	SHARED := -dynamiclib
+	HAVE_LUAJIT := 1
 	ifeq ($(arch),ppc)
 		ENDIANNESS_DEFINES += -DMSB_FIRST -DHAVE_NO_LANGEXTRA
     else
@@ -697,6 +701,22 @@ else
 	CC ?= gcc
 	SHARED := -shared -static-libgcc -static-libstdc++ -s -Wl,--version-script=src/drivers/libretro/link.T
     WANT_32BPP := 1
+
+	HAVE_LUAJIT := 1
+endif
+
+ifeq ($(HAVE_LUAJIT), 1)
+	CFLAGS += -DLUAJIT
+	CXXFLAGS += -DLUAJIT
+	LUAJIT_DIR := $(CORE_DIR)/deps/luajit
+	LUAJIT_LIB := $(CORE_DIR)/luajit/lib/libluajit.a
+	ifeq ($(platform), win)
+		LIBS += -L$(CORE_DIR)/luajit/lib -lluajit -lm -lwinmm
+	else
+		LIBS += -L$(CORE_DIR)/luajit/lib -lluajit -lm -ldl
+	endif
+else
+	LUAJIT_LIB :=
 endif
 
 ifeq ($(DEBUG), 1)
@@ -716,8 +736,8 @@ else
       CFLAGS     += -MT
       CXXFLAGS   += -MT
 	endif
-      CFLAGS     += -O2 -DNDEBUG
-      CXXFLAGS   += -O2 -DNDEBUG
+      CFLAGS     += -O3 -fno-strict-aliasing -fno-delete-null-pointer-checks -fwrapv -march=native -DNDEBUG
+      CXXFLAGS   += -O3 -fno-strict-aliasing -fno-delete-null-pointer-checks -fwrapv -march=native -DNDEBUG
 endif
 
 ifneq ($(SANITIZER),)
@@ -807,7 +827,40 @@ $(LIBRARY_NAME)_CFLAGS += $(COMMON_FLAGS) $(CFLAGS)
 ${LIBRARY_NAME}_FILES = $(SOURCES_C)
 include $(THEOS_MAKE_PATH)/library.mk
 else
-all: $(TARGET)
+all: $(LUAJIT_LIB) $(TARGET)
+
+LUAJIT_ZIP_URL := https://github.com/LuaJIT/LuaJIT/archive/refs/heads/v2.1.zip
+
+ifeq ($(OS),Windows_NT)
+	MKDIR_P = if not exist "$(subst /,\,$(1))" mkdir "$(subst /,\,$(1))"
+	CP      = copy /Y "$(subst /,\,$(1))" "$(subst /,\,$(2))"
+	MV_DIR  = move /Y "$(subst /,\,$(1))" "$(subst /,\,$(2))"
+	RM_F    = if exist "$(subst /,\,$(1))" del /F /Q "$(subst /,\,$(1))"
+else
+	MKDIR_P = mkdir -p $(1)
+	CP      = cp $(1) $(2)
+	MV_DIR  = mv $(1) $(2)
+	RM_F    = rm -f $(1)
+endif
+
+$(LUAJIT_LIB):
+ifeq ($(wildcard $(LUAJIT_DIR)/src/Makefile),)
+	$(call MKDIR_P,$(dir $(LUAJIT_DIR)))
+	curl -L $(LUAJIT_ZIP_URL) -o luajit.zip
+	tar -xf luajit.zip -C $(dir $(LUAJIT_DIR))
+	$(call MV_DIR,$(dir $(LUAJIT_DIR))LuaJIT-2.1,$(LUAJIT_DIR))
+	$(call RM_F,luajit.zip)
+endif
+	$(MAKE) -C $(LUAJIT_DIR)/src BUILDMODE=static CC="$(CC)" TARGET_SYS=$(if $(filter win,$(platform)),Windows,$(if $(filter osx,$(platform)),Darwin,Linux))
+	$(call MKDIR_P,$(CORE_DIR)/luajit/lib)
+	$(call MKDIR_P,$(CORE_DIR)/luajit/include)
+	$(call CP,$(LUAJIT_DIR)/src/libluajit.a,$(LUAJIT_LIB))
+	$(call CP,$(LUAJIT_DIR)/src/lauxlib.h,$(CORE_DIR)/luajit/include/)
+	$(call CP,$(LUAJIT_DIR)/src/lua.h,$(CORE_DIR)/luajit/include/)
+	$(call CP,$(LUAJIT_DIR)/src/luaconf.h,$(CORE_DIR)/luajit/include/)
+	$(call CP,$(LUAJIT_DIR)/src/luajit.h,$(CORE_DIR)/luajit/include/)
+	$(call CP,$(LUAJIT_DIR)/src/lualib.h,$(CORE_DIR)/luajit/include/)
+
 $(TARGET): $(OBJECTS)
 ifeq ($(STATIC_LINKING),1)
 ifneq (,$(findstring msvc,$(platform)))
